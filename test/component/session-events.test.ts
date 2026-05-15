@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
@@ -125,7 +125,8 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: `${process.cwd()}/src/acp/session.ts` }])
+  assert.equal((conn.updates[0]!.update as any).title, 'Read (src/acp/session.ts)')
+  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: join(process.cwd(), 'src/acp/session.ts') }])
 })
 
 test('PiAcpSession: emits agent_message_chunk for auto_retry_start with attempt/maxAttempts and rounded delay', async () => {
@@ -365,7 +366,44 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
+  assert.equal((conn.updates[0]!.update as any).title, 'Write (/tmp/test.txt)')
   assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+})
+
+test('PiAcpSession: updates streamed tool title when path becomes available', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: {
+      type: 'toolcall_start',
+      toolCall: { id: 't1', name: 'read', partialArgs: '{"path":' }
+    }
+  })
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: {
+      type: 'toolcall_end',
+      toolCall: { id: 't1', name: 'read', arguments: { path: 'src/index.ts' } }
+    }
+  })
+
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.equal(conn.updates.length, 2)
+  assert.equal((conn.updates[0]!.update as any).title, 'Read')
+  assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
+  assert.equal((conn.updates[1]!.update as any).title, 'Read (src/index.ts)')
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {
@@ -453,7 +491,7 @@ test('PiAcpSession: prompt resolves end_turn on agent_end', async () => {
   assert.equal(reason, 'end_turn')
 })
 
-test('PiAcpSession: re-emits startup info as the first chunk of the first prompt', async () => {
+test('PiAcpSession: emits startup info only once even if both out-of-turn and prompt paths race', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -477,13 +515,13 @@ test('PiAcpSession: re-emits startup info as the first chunk of the first prompt
 
   assert.equal(proc.prompts.length, 1)
   assert.equal(proc.prompts[0]!.message, 'hello')
-  assert.equal(conn.updates[0]!.update.sessionUpdate, 'agent_message_chunk')
+
+  // Startup info should be emitted exactly once (not duplicated).
+  const startupChunks = conn.updates.filter(
+    u => u.update.sessionUpdate === 'agent_message_chunk' && (u.update as any).content?.text === notice
+  )
+  assert.equal(startupChunks.length, 1)
   assert.deepEqual(conn.updates[0]!.update, {
-    sessionUpdate: 'agent_message_chunk',
-    content: { type: 'text', text: notice }
-  })
-  assert.equal(conn.updates[1]!.update.sessionUpdate, 'agent_message_chunk')
-  assert.deepEqual(conn.updates[1]!.update, {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: notice }
   })

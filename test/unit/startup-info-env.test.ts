@@ -1,81 +1,119 @@
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { NewSessionRequest } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
 
+interface TestSession {
+  sessionId: string
+  cwd: string
+  proc: {
+    getAvailableModels(): Promise<{ models: Array<{ provider: string; id: string; name: string }> }>
+    getState(): Promise<{ thinkingLevel: string; model: { provider: string; id: string } }>
+  }
+  setStartupInfo(text: string): void
+  sendStartupInfoIfPending(): void
+}
+
 class FakeSessions {
-  constructor(private readonly session: any) {}
-  async create(_params: any) {
+  public constructor(private readonly session: TestSession) {}
+
+  public async create(params: unknown): Promise<TestSession> {
+    assert.equal((params as { cwd?: unknown }).cwd, this.session.cwd)
     return this.session
   }
 }
 
-test('PiAcpAgent: quietStartup=true disables startup info generation/emission', async () => {
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR
+function makeTempDir(t: TestContext, prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
 
-  // Force quietStartup in pi settings by pointing PI_CODING_AGENT_DIR at a temp dir.
-  const { mkdtempSync, writeFileSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-quietstartup-'))
-  writeFileSync(join(dir, 'settings.json'), JSON.stringify({ quietStartup: true }, null, 2), 'utf-8')
-  process.env.PI_CODING_AGENT_DIR = dir
+function setEnv(t: TestContext, key: string, value: string): void {
+  const previous = process.env[key]
+  process.env[key] = value
+  t.after(() => {
+    if (previous == null) delete process.env[key]
+    else process.env[key] = previous
+  })
+}
 
-  // Spy on setTimeout calls (agent schedules startup info + available commands)
-  const realSetTimeout = globalThis.setTimeout
-  const timeouts: Array<unknown> = []
-  ;(globalThis as any).setTimeout = (fn: unknown, _ms?: number) => {
-    timeouts.push(fn)
-    return 0 as any
-  }
+async function startSession(session: TestSession, request: NewSessionRequest): ReturnType<PiAcpAgent['newSession']> {
+  const conn = new FakeAgentSideConnection()
+  const agent = new PiAcpAgent(asAgentConn(conn), {})
+  const testAgent = agent as unknown as { sessions: FakeSessions }
+  testAgent.sessions = new FakeSessions(session)
+  return agent.newSession(request)
+}
 
-  try {
-    const conn = new FakeAgentSideConnection()
-
-    let setStartupInfoCalled = false
-    const session = {
-      sessionId: 's1',
-      cwd: process.cwd(),
-      proc: {
-        async getAvailableModels() {
-          return { models: [{ provider: 'test', id: 'model', name: 'model' }] }
-        },
-        async getState() {
-          return {
-            thinkingLevel: 'medium',
-            model: { provider: 'test', id: 'model' }
-          }
+function makeSession(cwd = process.cwd()): TestSession {
+  return {
+    sessionId: 's1',
+    cwd,
+    proc: {
+      async getAvailableModels() {
+        return { models: [{ provider: 'test', id: 'model', name: 'model' }] }
+      },
+      async getState() {
+        return {
+          thinkingLevel: 'medium',
+          model: { provider: 'test', id: 'model' }
         }
-      },
-      setStartupInfo(_text: string) {
-        setStartupInfoCalled = true
-      },
-      sendStartupInfoIfPending() {
-        // may be called when an update notice is available
       }
+    },
+    setStartupInfo(_text: string) {
+      // noop
+    },
+    sendStartupInfoIfPending() {
+      // noop
     }
-
-    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
-    ;(agent as any).sessions = new FakeSessions(session) as any
-
-    const res = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
-
-    const startupInfo = res?._meta?.piAcp?.startupInfo ?? null
-
-    // When quietStartup=true the full prelude is suppressed. However, an update notice
-    // (if one exists) is still surfaced because it's high-signal and actionable.
-    // The test must tolerate both cases since the live npm check may or may not find an update.
-    if (startupInfo) {
-      assert.match(startupInfo, /New version available/)
-      assert.equal(setStartupInfoCalled, true)
-      assert.equal(timeouts.length, 2)
-    } else {
-      assert.equal(setStartupInfoCalled, false)
-      assert.equal(timeouts.length, 1)
-    }
-  } finally {
-    ;(globalThis as any).setTimeout = realSetTimeout
-    if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir
   }
+}
+
+test('PiAcpAgent: quietStartup=true suppresses the welcome startup info', async t => {
+  const agentDir = makeTempDir(t, 'pi-acp-quietstartup-')
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ quietStartup: true }, null, 2), 'utf-8')
+  setEnv(t, 'PI_CODING_AGENT_DIR', agentDir)
+  setEnv(t, 'PI_ACP_DISABLE_UPDATE_CHECK', 'true')
+
+  let setStartupInfoCalled = false
+  const session: TestSession = {
+    ...makeSession(),
+    setStartupInfo(_text: string) {
+      setStartupInfoCalled = true
+    },
+    sendStartupInfoIfPending() {
+      // noop
+    }
+  }
+
+  const request = { cwd: process.cwd(), mcpServers: [] } satisfies NewSessionRequest
+  const response = await startSession(session, request)
+
+  assert.equal(response?._meta?.piAcp?.startupInfo ?? null, null)
+  assert.equal(setStartupInfoCalled, false)
+})
+
+test('PiAcpAgent: startup info uses compact welcome summary', async t => {
+  const cwd = makeTempDir(t, 'pi-acp-startup-cwd-')
+  const agentDir = makeTempDir(t, 'pi-acp-startup-agent-')
+  mkdirSync(join(agentDir, 'extensions'))
+  writeFileSync(join(cwd, 'AGENTS.md'), '# Agent instructions\n', 'utf-8')
+  writeFileSync(join(agentDir, 'extensions', 'a.ts'), '', 'utf-8')
+  writeFileSync(join(agentDir, 'extensions', 'b.js'), '', 'utf-8')
+  writeFileSync(join(agentDir, 'extensions', 'ignored.txt'), '', 'utf-8')
+  writeFileSync(join(agentDir, 'extensions', 'ignored.md'), '', 'utf-8')
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ packages: ['npm:@example/pi-extension'] }), 'utf-8')
+  setEnv(t, 'PI_CODING_AGENT_DIR', agentDir)
+  setEnv(t, 'PI_ACP_DISABLE_UPDATE_CHECK', 'true')
+
+  const request = { cwd, mcpServers: [] } satisfies NewSessionRequest
+  const response = await startSession(makeSession(cwd), request)
+  const startupInfo = response?._meta?.piAcp?.startupInfo ?? null
+
+  assert.equal(startupInfo, 'Welcome to PI!\n\n- 3 extensions loaded\n- AGENTS.md loaded\n')
 })

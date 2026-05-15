@@ -71,14 +71,25 @@ type SpawnParams = {
   sessionPath?: string
 }
 
+export type PiRpcExitInfo = {
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
 export class PiRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
+  private exitHandlers: Array<(info: PiRpcExitInfo) => void> = []
   private readonly preludeLines: string[] = []
+  private stderrTail = ''
+  private exitInfo: PiRpcExitInfo | null = null
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
+    child.stderr.on('data', chunk => {
+      this.captureStderr(chunk)
+    })
 
     const rl = readline.createInterface({ input: child.stdout })
     rl.on('line', line => {
@@ -113,6 +124,10 @@ export class PiRpcProcess {
       const err = new Error(`pi process exited (code=${code}, signal=${signal})`)
       for (const [, p] of this.pending) p.reject(err)
       this.pending.clear()
+      const info: PiRpcExitInfo = { code, signal: signal as NodeJS.Signals | null }
+      this.exitInfo = info
+      for (const h of this.exitHandlers) h(info)
+      this.exitHandlers = []
     })
 
     child.on('error', err => {
@@ -175,10 +190,6 @@ export class PiRpcProcess {
       throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e })
     }
 
-    child.stderr.on('data', () => {
-      // leave stderr untouched; ACP clients may capture it.
-    })
-
     const proc = new PiRpcProcess(child)
 
     // Best-effort handshake.
@@ -193,8 +204,10 @@ export class PiRpcProcess {
         const { dirname } = await import('node:path')
         mkdirSync(dirname(sessionFile), { recursive: true })
       }
-    } catch {
-      // ignore for now
+    } catch (e) {
+      if (proc.exitInfo) {
+        throw new PiRpcSpawnError(proc.describeClosedProcess('Could not start pi'), { cause: e })
+      }
     }
 
     return proc
@@ -204,6 +217,13 @@ export class PiRpcProcess {
     this.eventHandlers.push(handler)
     return () => {
       this.eventHandlers = this.eventHandlers.filter(h => h !== handler)
+    }
+  }
+
+  onExit(handler: (info: PiRpcExitInfo) => void): () => void {
+    this.exitHandlers.push(handler)
+    return () => {
+      this.exitHandlers = this.exitHandlers.filter(h => h !== handler)
     }
   }
 
@@ -314,7 +334,27 @@ export class PiRpcProcess {
     return res.data
   }
 
+  /**
+   * Send an extension_ui_response back to pi.
+   * Used to resolve dialog methods (confirm, select, input, editor)
+   * that pi's extensions invoke via ctx.ui.
+   */
+  sendExtensionUiResponse(id: string, response: { confirmed?: boolean; value?: string; cancelled?: boolean }): void {
+    if (this.exitInfo || this.child.stdin.destroyed || !this.child.stdin.writable) return
+
+    const msg = JSON.stringify({ type: 'extension_ui_response', id, ...response }) + '\n'
+    try {
+      this.child.stdin.write(msg)
+    } catch {
+      // ignore write failures; the process may have exited
+    }
+  }
+
   private request(cmd: PiRpcCommand): Promise<PiRpcResponse> {
+    if (this.exitInfo || this.child.stdin.destroyed || !this.child.stdin.writable) {
+      return Promise.reject(new Error(this.describeClosedProcess('pi process is not available')))
+    }
+
     const id = crypto.randomUUID()
     const withId = { ...cmd, id }
 
@@ -327,13 +367,29 @@ export class PiRpcProcess {
         this.child.stdin.write(line, err => {
           if (err) {
             this.pending.delete(id)
-            reject(err)
+            reject(this.exitInfo ? new Error(this.describeClosedProcess('pi process is not available')) : err)
           }
         })
       } catch (e) {
         this.pending.delete(id)
-        reject(e)
+        reject(this.exitInfo ? new Error(this.describeClosedProcess('pi process is not available')) : e)
       }
     })
+  }
+
+  private captureStderr(chunk: unknown): void {
+    const next = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+    this.stderrTail = `${this.stderrTail}${next}`.slice(-4096)
+  }
+
+  private describeClosedProcess(prefix: string): string {
+    const stderr = this.stderrTail.trim()
+    if (stderr) return `${prefix}: ${stderr}`
+
+    if (this.exitInfo) {
+      return `${prefix}: pi process exited (code=${this.exitInfo.code}, signal=${this.exitInfo.signal})`
+    }
+
+    return prefix
   }
 }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { toolResultToText } from '../../src/acp/translate/pi-tools.js'
+import { formatToolCallTitle, toolResultToText } from '../../src/acp/translate/pi-tools.js'
 
 test('toolResultToText: extracts text from content blocks', () => {
   const text = toolResultToText({
@@ -34,4 +34,9 @@ test('toolResultToText: extracts bash stdout/stderr from details', () => {
   assert.match(text, /stderr:/)
   assert.match(text, /warn/)
   assert.match(text, /exit code: 0/)
+})
+
+test('formatToolCallTitle: capitalizes tool names and appends path', () => {
+  assert.equal(formatToolCallTitle('read', { path: 'src/index.ts' }), 'Read (src/index.ts)')
+  assert.equal(formatToolCallTitle('list_directory'), 'List Directory')
 })

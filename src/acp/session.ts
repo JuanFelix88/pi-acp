@@ -2,6 +2,7 @@ import type {
   AgentSideConnection,
   ContentBlock,
   McpServer,
+  PermissionOption,
   SessionUpdate,
   ToolCallContent,
   ToolCallLocation,
@@ -11,9 +12,9 @@ import { RequestError } from '@agentclientprotocol/sdk'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
-import { PiRpcProcess, PiRpcSpawnError, type PiRpcEvent } from '../pi-rpc/process.js'
+import { PiRpcProcess, PiRpcSpawnError, type PiRpcEvent, type PiRpcExitInfo } from '../pi-rpc/process.js'
 import { SessionStore } from './session-store.js'
-import { toolResultToText } from './translate/pi-tools.js'
+import { formatToolCallTitle, toolResultToText } from './translate/pi-tools.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 
 type SessionCreateParams = {
@@ -179,8 +180,7 @@ export class PiAcpSession {
   readonly mcpServers: McpServer[]
 
   private startupInfo: string | null = null
-  private startupInfoSentOutOfTurn = false
-  private startupInfoSentInPrompt = false
+  private startupInfoSent = false
 
   readonly proc: PiRpcProcess
   private readonly conn: AgentSideConnection
@@ -227,12 +227,12 @@ export class PiAcpSession {
     this.fileCommands = opts.fileCommands ?? []
 
     this.proc.onEvent(ev => this.handlePiEvent(ev))
+    this.proc.onExit(info => this.handleProcessExit(info))
   }
 
   setStartupInfo(text: string) {
     this.startupInfo = text
-    this.startupInfoSentOutOfTurn = false
-    this.startupInfoSentInPrompt = false
+    this.startupInfoSent = false
   }
 
   /**
@@ -241,18 +241,8 @@ export class PiAcpSession {
    * callers can invoke this shortly after session/new returns.
    */
   sendStartupInfoIfPending(): void {
-    if (this.startupInfoSentOutOfTurn || !this.startupInfo) return
-    this.startupInfoSentOutOfTurn = true
-
-    this.emit({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: this.startupInfo }
-    })
-  }
-
-  private sendStartupInfoOnFirstPromptIfPending(): void {
-    if (this.startupInfoSentInPrompt || !this.startupInfo) return
-    this.startupInfoSentInPrompt = true
+    if (this.startupInfoSent || !this.startupInfo) return
+    this.startupInfoSent = true
 
     this.emit({
       sessionUpdate: 'agent_message_chunk',
@@ -263,7 +253,7 @@ export class PiAcpSession {
   async prompt(message: string, images: unknown[] = []): Promise<StopReason> {
     // Keep a prompt-path fallback because some clients may ignore the best-effort
     // pre-prompt notification sent right after session/new.
-    this.sendStartupInfoOnFirstPromptIfPending()
+    this.sendStartupInfoIfPending()
 
     // pi RPC mode disables slash command expansion, so we do it here.
     const expandedMessage = expandSlashCommand(message, this.fileCommands)
@@ -389,6 +379,36 @@ export class PiAcpSession {
     })
   }
 
+  private handleProcessExit(_info: PiRpcExitInfo): void {
+    if (this.pendingTurn) {
+      const turn = this.pendingTurn
+      this.pendingTurn = null
+      this.inAgentLoop = false
+
+      this.emit({
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: 'The agent process exited unexpectedly. The session may be in an inconsistent state.'
+        }
+      })
+
+      void this.flushEmits().finally(() => {
+        turn.resolve(this.cancelRequested ? 'cancelled' : 'error')
+      })
+    }
+
+    const queued = this.turnQueue.splice(0, this.turnQueue.length)
+    for (const t of queued) t.resolve('error')
+
+    if (queued.length > 0) {
+      this.emit({
+        sessionUpdate: 'session_info_update',
+        _meta: { piAcp: { queueDepth: 0, running: false } }
+      })
+    }
+  }
+
   private handlePiEvent(ev: PiRpcEvent) {
     const type = String((ev as any).type ?? '')
 
@@ -440,6 +460,7 @@ export class PiAcpSession {
                   })()
 
             const locations = toToolCallLocations(rawInput, this.cwd)
+            const title = formatToolCallTitle(toolName, rawInput)
             const existingStatus = this.currentToolCalls.get(toolCallId)
             // IMPORTANT: never downgrade status (e.g. if we already marked in_progress via tool_execution_start).
             const status = existingStatus ?? 'pending'
@@ -449,7 +470,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call',
                 toolCallId,
-                title: toolName,
+                title,
                 kind: toToolKind(toolName),
                 status,
                 locations,
@@ -462,6 +483,7 @@ export class PiAcpSession {
                 sessionUpdate: 'tool_call_update',
                 toolCallId,
                 status,
+                title,
                 locations,
                 rawInput
               })
@@ -499,6 +521,7 @@ export class PiAcpSession {
         }
 
         const locations = toToolCallLocations(args, this.cwd, line)
+        const title = formatToolCallTitle(toolName, args)
 
         // If we already surfaced the tool call while the model streamed it, just transition.
         if (!this.currentToolCalls.has(toolCallId)) {
@@ -506,7 +529,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call',
             toolCallId,
-            title: toolName,
+            title,
             kind: toToolKind(toolName),
             status: 'in_progress',
             locations,
@@ -518,6 +541,7 @@ export class PiAcpSession {
             sessionUpdate: 'tool_call_update',
             toolCallId,
             status: 'in_progress',
+            title,
             locations,
             rawInput: args
           })
@@ -672,8 +696,313 @@ export class PiAcpSession {
         break
       }
 
+      case 'session_info_changed': {
+        const name = (ev as any).name
+        if (typeof name === 'string' && name) {
+          this.emit({
+            sessionUpdate: 'session_info_update',
+            title: name,
+            updatedAt: new Date().toISOString()
+          })
+        }
+        break
+      }
+
+      case 'extension_ui_request': {
+        this.handleExtensionUiRequest(ev)
+        break
+      }
+
       default:
         break
+    }
+  }
+
+  private handleExtensionUiRequest(ev: PiRpcEvent): void {
+    const method = String((ev as any).method ?? '')
+    const id = String((ev as any).id ?? '')
+
+    if (!id) return
+
+    // Fire-and-forget methods: notify the client but don't block pi.
+    switch (method) {
+      case 'notify': {
+        const message = String((ev as any).message ?? '')
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `[Extension] ${message}` } satisfies ContentBlock
+        })
+        return
+      }
+
+      case 'setStatus': {
+        // No direct ACP equivalent; ignore silently.
+        return
+      }
+
+      case 'setWidget':
+      case 'setTitle':
+      case 'set_editor_text': {
+        // No direct ACP equivalent; ignore silently.
+        return
+      }
+    }
+
+    // Dialog methods that map to ACP request_permission.
+    if (method === 'confirm') {
+      void this.handleConfirmUi(id, ev)
+      return
+    }
+
+    if (method === 'select') {
+      void this.handleSelectUi(id, ev)
+      return
+    }
+
+    if (method === 'input') {
+      void this.handleInputUi(id, ev)
+      return
+    }
+
+    // editor: ACP has no multi-line text input. Auto-cancel and notify.
+    if (method === 'editor') {
+      const title = String((ev as any).title ?? method)
+      this.emit({
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: `[Extension UI] "${title}" requires a multi-line text editor which is not supported by this client. Auto-cancelled.`
+        } satisfies ContentBlock
+      })
+      this.proc.sendExtensionUiResponse(id, { cancelled: true })
+      return
+    }
+
+    // Unknown method: auto-cancel.
+    this.proc.sendExtensionUiResponse(id, { cancelled: true })
+  }
+
+  private async handleConfirmUi(id: string, ev: PiRpcEvent): Promise<void> {
+    const title = String((ev as any).title ?? 'Confirmation')
+    const message = String((ev as any).message ?? '')
+
+    // Emit a synthetic pending tool call so the client can render context.
+    this.emit({
+      sessionUpdate: 'tool_call',
+      toolCallId: id,
+      title: `Extension: ${title}`,
+      kind: 'other' as ToolKind,
+      status: 'pending',
+      rawInput: { method: 'confirm', title, message },
+      _meta: { piAcp: { extensionUi: true } }
+    } as any)
+
+    const options: PermissionOption[] = [
+      { optionId: 'confirm-yes', name: 'Yes', kind: 'allow_once' },
+      { optionId: 'confirm-no', name: 'No', kind: 'reject_once' }
+    ]
+
+    try {
+      const response = await this.conn.requestPermission({
+        sessionId: this.sessionId,
+        toolCall: {
+          toolCallId: id,
+          title: `Extension: ${title}`,
+          status: 'pending',
+          content: message
+            ? [{ type: 'content', content: { type: 'text', text: message } } satisfies ToolCallContent]
+            : undefined
+        },
+        options,
+        _meta: { piAcp: { extensionUi: true, method: 'confirm' } }
+      } as any)
+
+      const confirmed = response.outcome.outcome === 'selected' && (response.outcome as any).optionId === 'confirm-yes'
+
+      this.proc.sendExtensionUiResponse(id, { confirmed })
+
+      this.emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        content: [
+          {
+            type: 'content',
+            content: { type: 'text', text: confirmed ? 'Confirmed' : 'Rejected' }
+          } satisfies ToolCallContent
+        ]
+      })
+    } catch {
+      this.proc.sendExtensionUiResponse(id, { cancelled: true })
+      this.emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Cancelled' } } satisfies ToolCallContent]
+      })
+    }
+  }
+
+  private async handleSelectUi(id: string, ev: PiRpcEvent): Promise<void> {
+    const title = String((ev as any).title ?? 'Select')
+    const rawOptions: string[] = Array.isArray((ev as any).options) ? (ev as any).options : []
+
+    if (rawOptions.length === 0) {
+      this.proc.sendExtensionUiResponse(id, { cancelled: true })
+      return
+    }
+
+    // Emit a synthetic pending tool call.
+    this.emit({
+      sessionUpdate: 'tool_call',
+      toolCallId: id,
+      title: `Extension: ${title}`,
+      kind: 'other' as ToolKind,
+      status: 'pending',
+      rawInput: { method: 'select', title, options: rawOptions },
+      _meta: { piAcp: { extensionUi: true } }
+    } as any)
+
+    const options: PermissionOption[] = rawOptions.map((opt, i) => ({
+      optionId: `select-${i}`,
+      name: opt,
+      kind: 'allow_once' as const,
+      _meta: { originalValue: opt }
+    }))
+
+    try {
+      const response = await this.conn.requestPermission({
+        sessionId: this.sessionId,
+        toolCall: {
+          toolCallId: id,
+          title: `Extension: ${title}`,
+          status: 'pending'
+        },
+        options,
+        _meta: { piAcp: { extensionUi: true, method: 'select' } }
+      } as any)
+
+      if (response.outcome.outcome === 'selected') {
+        const selectedId = (response.outcome as any).optionId as string
+        // Find the original option value from the option id.
+        const selectedOpt = options.find(o => o.optionId === selectedId)
+        const value = selectedOpt?._meta ? (selectedOpt._meta as any).originalValue : (selectedOpt?.name ?? '')
+
+        this.proc.sendExtensionUiResponse(id, { value: String(value) })
+
+        this.emit({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: id,
+          status: 'completed',
+          content: [
+            { type: 'content', content: { type: 'text', text: `Selected: ${value}` } } satisfies ToolCallContent
+          ]
+        })
+      } else {
+        this.proc.sendExtensionUiResponse(id, { cancelled: true })
+
+        this.emit({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: id,
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'Cancelled' } } satisfies ToolCallContent]
+        })
+      }
+    } catch {
+      this.proc.sendExtensionUiResponse(id, { cancelled: true })
+      this.emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Cancelled' } } satisfies ToolCallContent]
+      })
+    }
+  }
+
+  private async handleInputUi(id: string, ev: PiRpcEvent): Promise<void> {
+    const title = String((ev as any).title ?? 'Input')
+    const placeholder = String((ev as any).placeholder ?? '')
+
+    // Emit a synthetic pending tool call so the client can render context.
+    this.emit({
+      sessionUpdate: 'tool_call',
+      toolCallId: id,
+      title: `Extension: ${title}`,
+      kind: 'other' as ToolKind,
+      status: 'pending',
+      rawInput: { method: 'input', title, placeholder },
+      _meta: { piAcp: { extensionUi: true } }
+    } as any)
+
+    // Present the placeholder as context and a single "Provide input" option.
+    // The client's permission UI shows the option as a button.
+    // If the client supports _meta extensibility, it can render a text field.
+    const options: PermissionOption[] = [
+      { optionId: 'input-provide', name: 'Provide input', kind: 'allow_once' },
+      { optionId: 'input-skip', name: 'Skip', kind: 'reject_once' }
+    ]
+
+    try {
+      const response = await this.conn.requestPermission({
+        sessionId: this.sessionId,
+        toolCall: {
+          toolCallId: id,
+          title: `Extension: ${title}`,
+          status: 'pending',
+          content: placeholder
+            ? [{ type: 'content', content: { type: 'text', text: placeholder } } satisfies ToolCallContent]
+            : undefined
+        },
+        options,
+        _meta: {
+          piAcp: {
+            extensionUi: true,
+            method: 'input',
+            placeholder,
+            // Signal to capable clients that a text input is expected.
+            // The client can render a text field and return the value
+            // via _meta.inputValue on the selected outcome.
+            expectsTextInput: true
+          }
+        }
+      } as any)
+
+      if (response.outcome.outcome === 'selected' && (response.outcome as any).optionId === 'input-provide') {
+        // Check if the client provided the text via _meta extensibility.
+        const outcomeMeta = (response.outcome as any)._meta as { inputValue?: string } | undefined
+        const value = typeof outcomeMeta?.inputValue === 'string' ? outcomeMeta.inputValue : ''
+
+        this.proc.sendExtensionUiResponse(id, { value })
+
+        this.emit({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: id,
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: { type: 'text', text: value ? `Input: ${value}` : 'Input provided (empty)' }
+            } satisfies ToolCallContent
+          ]
+        })
+      } else {
+        this.proc.sendExtensionUiResponse(id, { cancelled: true })
+
+        this.emit({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: id,
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'Cancelled' } } satisfies ToolCallContent]
+        })
+      }
+    } catch {
+      this.proc.sendExtensionUiResponse(id, { cancelled: true })
+      this.emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Cancelled' } } satisfies ToolCallContent]
+      })
     }
   }
 }

@@ -49,3 +49,22 @@ export function toolResultToText(result: unknown): string {
     return String(result)
   }
 }
+
+type ToolArgsWithPath = {
+  path?: unknown
+}
+
+export function formatToolCallTitle(toolName: string, args?: unknown): string {
+  const title = toolName
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map(part => part[0]?.toUpperCase() + part.slice(1))
+    .join(' ')
+
+  const path =
+    typeof (args as ToolArgsWithPath | null | undefined)?.path === 'string'
+      ? (args as { path: string }).path.trim()
+      : undefined
+
+  return path ? `${title || 'Tool'} (${path})` : title || 'Tool'
+}

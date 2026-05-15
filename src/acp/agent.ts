@@ -22,6 +22,7 @@ import {
 import { getAuthMethods } from './auth.js'
 import { SessionManager } from './session.js'
 import { SessionStore } from './session-store.js'
+import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSessionFile } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
@@ -32,10 +33,11 @@ import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-setti
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { isAbsolute } from 'node:path'
-import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
 type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 
@@ -94,7 +96,6 @@ function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableC
 
   return out
 }
-import { fileURLToPath } from 'node:url'
 
 const pkg = readNearestPackageJson(import.meta.url)
 
@@ -259,19 +260,20 @@ export class PiAcpAgent implements ACPAgent {
         : ''
       : buildStartupInfo({
           cwd: params.cwd,
-          fileCommands,
           updateNotice
         })
 
-    if (preludeText)
+    if (preludeText) {
       session.setStartupInfo(preludeText)
+    }
 
-      // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
-      // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
-      // It does NOT affect other client windows because they run in separate agent processes.
-      //
-      // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
+    // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
+    // It does NOT affect other client windows because they run in separate agent processes.
+    //
+    // (Tests sometimes stub out `this.sessions`, so guard the call.)
+    const sessionCollection = this.sessions as unknown as { closeAllExcept?: (sessionId: string) => void }
+    sessionCollection.closeAllExcept?.(session.sessionId)
 
     const response = {
       sessionId: session.sessionId,
@@ -287,6 +289,26 @@ export class PiAcpAgent implements ACPAgent {
     // Try to send it immediately after session/new returns; if the client ignores it,
     // it will still be emitted as the first chunk of the first prompt.
     if (preludeText) setTimeout(() => session.sendStartupInfoIfPending(), 0)
+
+    // Emit session title if an extension set it during session_start.
+    // pi's RPC mode subscribes to events AFTER bindExtensions() completes, so any
+    // session_info_changed event emitted during session_start is lost. We recover it
+    // by reading sessionName from the state we already fetched.
+    const sessionName = typeof state?.sessionName === 'string' ? state.sessionName : null
+    if (sessionName) {
+      setTimeout(() => {
+        this.conn
+          .sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'session_info_update',
+              title: sessionName,
+              updatedAt: new Date().toISOString()
+            }
+          })
+          .catch(() => {})
+      }, 0)
+    }
 
     // Advertise slash commands (ACP: available_commands_update)
     // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
@@ -949,6 +971,16 @@ export class PiAcpAgent implements ACPAgent {
     const models = await getModelState(proc)
     const thinking = await getThinkingState(proc)
 
+    // Recover session name that may have been set by extensions during session_start
+    // (pi's RPC subscriber is attached after bindExtensions, so session_info_changed is lost).
+    let loadSessionState: any = null
+    try {
+      loadSessionState = (await proc.getState()) as any
+    } catch {
+      // ignore
+    }
+    const loadSessionName = typeof loadSessionState?.sessionName === 'string' ? loadSessionState.sessionName : null
+
     const response = {
       models,
       modes: thinking,
@@ -990,6 +1022,21 @@ export class PiAcpAgent implements ACPAgent {
         })
       })()
     }, 0)
+
+    if (loadSessionName) {
+      setTimeout(() => {
+        this.conn
+          .sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'session_info_update',
+              title: loadSessionName,
+              updatedAt: new Date().toISOString()
+            }
+          })
+          .catch(() => {})
+      }, 0)
+    }
 
     return response
   }
@@ -1161,20 +1208,25 @@ async function getModelState(
   }
 }
 
+function parseSemverBase(v: string): [number, number, number] | null {
+  const match = /(\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?/.exec(v)
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+function normalizeSemver(v: string): string | null {
+  const parsed = parseSemverBase(v)
+  return parsed ? parsed.join('.') : null
+}
+
 function isSemver(v: string): boolean {
-  return /^\d+\.\d+\.\d+(?:[-+].+)?$/.test(v)
+  return normalizeSemver(v) !== null
 }
 
 function compareSemver(a: string, b: string): number {
-  // Very small comparator for x.y.z (ignores pre-release/build beyond making them "not greater" unless base differs)
-  const pa = a
-    .split(/[.-]/)
-    .slice(0, 3)
-    .map(n => Number(n))
-  const pb = b
-    .split(/[.-]/)
-    .slice(0, 3)
-    .map(n => Number(n))
+  const pa = parseSemverBase(a) ?? [0, 0, 0]
+  const pb = parseSemverBase(b) ?? [0, 0, 0]
+
   for (let i = 0; i < 3; i++) {
     const da = pa[i] ?? 0
     const db = pb[i] ?? 0
@@ -1184,190 +1236,107 @@ function compareSemver(a: string, b: string): number {
   return 0
 }
 
+let cachedUpdateNotice: string | null | undefined
+
+function getPiVersionOutput(): string {
+  const piCommandOverride = process.env.PI_ACP_PI_COMMAND?.trim()
+
+  if (piCommandOverride) {
+    const result = spawnSync(`${piCommandOverride} --version`, {
+      encoding: 'utf-8',
+      shell: true,
+      timeout: 800
+    })
+    return String(result.stdout ?? '').trim() || String(result.stderr ?? '').trim()
+  }
+
+  const piCommand = getPiCommand()
+  const result = spawnSync(piCommand, ['--version'], {
+    encoding: 'utf-8',
+    shell: shouldUseShellForPiCommand(piCommand),
+    timeout: 800
+  })
+  return String(result.stdout ?? '').trim() || String(result.stderr ?? '').trim()
+}
+
 function buildUpdateNotice(): string | null {
+  if (process.env.PI_ACP_DISABLE_UPDATE_CHECK === 'true') return null
+  if (cachedUpdateNotice !== undefined) return cachedUpdateNotice
+
   // Best-effort update check against npm registry.
   // Important: keep it fast to not slow down session/new.
   try {
-    const piVersion = spawnSync('pi', ['--version'], { encoding: 'utf-8' })
-    const installed = (String(piVersion.stdout ?? '').trim() || String(piVersion.stderr ?? '').trim()).replace(
-      /^v/i,
-      ''
-    )
+    const installed = normalizeSemver(getPiVersionOutput().replace(/^v/i, ''))
 
-    if (!installed || !isSemver(installed)) return null
+    if (!installed || !isSemver(installed)) {
+      cachedUpdateNotice = null
+      return cachedUpdateNotice
+    }
 
     const latestRes = spawnSync('npm', ['view', '@earendil-works/pi-coding-agent', 'version'], {
       encoding: 'utf-8',
       timeout: 800
     })
-    const latest = String(latestRes.stdout ?? '')
-      .trim()
-      .replace(/^v/i, '')
+    const latest = normalizeSemver(
+      String(latestRes.stdout ?? '')
+        .trim()
+        .replace(/^v/i, '')
+    )
 
-    if (!latest || !isSemver(latest)) return null
-    if (compareSemver(latest, installed) <= 0) return null
+    if (!latest || !isSemver(latest) || compareSemver(latest, installed) <= 0) cachedUpdateNotice = null
+    else {
+      cachedUpdateNotice = `New version available: v${latest} (installed v${installed}). Run: \`npm i -g @earendil-works/pi-coding-agent\``
+    }
 
-    return `New version available: v${latest} (installed v${installed}). Run: \`npm i -g @earendil-works/pi-coding-agent\``
+    return cachedUpdateNotice
   } catch {
-    return null
+    cachedUpdateNotice = null
+    return cachedUpdateNotice
   }
 }
 
-function buildStartupInfo(opts: {
-  cwd: string
-  fileCommands: ReturnType<typeof loadSlashCommands>
-  updateNotice: string | null
-}): string {
-  void opts.fileCommands
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return count === 1 ? singular : plural
+}
 
-  const md: string[] = []
-
-  // pi version header
+function countLoadedExtensions(): number {
   try {
-    const piVersion = spawnSync('pi', ['--version'], { encoding: 'utf-8' })
-    const installed = (String(piVersion.stdout ?? '').trim() || String(piVersion.stderr ?? '').trim()).replace(
-      /^v/i,
-      ''
-    )
-    if (installed) {
-      md.push(`pi v${installed}`)
-      md.push('---')
-      md.push('')
-    }
-  } catch {
-    // ignore
-  }
+    let count = 0
+    const agentDir = getAgentDir()
+    const extDir = join(agentDir, 'extensions')
 
-  const addSection = (title: string, items: string[]) => {
-    const cleaned = items.map(s => s.trim()).filter(Boolean)
-    if (!cleaned.length) return
-
-    md.push(`## ${title}`)
-    for (const item of cleaned) md.push(`- ${item}`)
-    md.push('')
-  }
-
-  // Context
-  const contextItems: string[] = []
-  const contextPath = join(opts.cwd, 'AGENTS.md')
-  if (existsSync(contextPath)) contextItems.push(contextPath)
-  addSection('Context', contextItems)
-
-  // Skills
-  const skillsItems: string[] = []
-
-  const pushSkillFromRoot = (root: string) => {
     try {
-      // Direct .md files in root
-      for (const e of readdirSync(root)) {
-        const p = join(root, e)
-        try {
-          const st = statSync(p)
-          if (st.isFile() && e.toLowerCase().endsWith('.md')) {
-            skillsItems.push(p)
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      // Recursive SKILL.md under subdirectories
-      const stack: string[] = [root]
-      while (stack.length) {
-        const dir = stack.pop()!
-        let entries: string[] = []
-        try {
-          entries = readdirSync(dir)
-        } catch {
-          continue
-        }
-
-        for (const name of entries) {
-          // Skip obvious noise
-          if (name === 'node_modules' || name === '.git') continue
-          const p = join(dir, name)
-          let st
-          try {
-            st = statSync(p)
-          } catch {
-            continue
-          }
-          if (st.isDirectory()) {
-            stack.push(p)
-          } else if (st.isFile() && name === 'SKILL.md') {
-            skillsItems.push(p)
-          }
-        }
-      }
+      count += readdirSync(extDir).filter(f => (f.endsWith('.ts') && !f.endsWith('.d.ts')) || f.endsWith('.js')).length
     } catch {
       // ignore
     }
-  }
 
-  // Global skills
-  // Use getAgentDir() so this respects PI_CODING_AGENT_DIR overrides.
-  const globalSkillsDir = join(getAgentDir(), 'skills')
-  pushSkillFromRoot(globalSkillsDir)
-
-  // Also support ~/.agents/skills (pi skill discovery)
-  const legacyAgentsSkillsDir = join(process.env.HOME ?? '', '.agents', 'skills')
-  pushSkillFromRoot(legacyAgentsSkillsDir)
-
-  // Project skills (.pi/skills)
-  const projectSkillsDir = join(opts.cwd, '.pi', 'skills')
-  pushSkillFromRoot(projectSkillsDir)
-
-  addSection('Skills', skillsItems)
-
-  // Prompts
-  const promptsItems: string[] = []
-  const promptsDir = join(process.env.HOME ?? '', '.pi', 'agent', 'prompts')
-  try {
-    const prompts = readdirSync(promptsDir).filter(f => f.endsWith('.md'))
-    for (const f of prompts) promptsItems.push(`/${basename(f, '.md')}`)
-  } catch {
-    // ignore
-  }
-  addSection('Prompts', promptsItems)
-
-  // Extensions
-  const extItems: string[] = []
-  const extDir = join(process.env.HOME ?? '', '.pi', 'agent', 'extensions')
-  try {
-    const exts = readdirSync(extDir).filter(f => f.endsWith('.ts') || f.endsWith('.js'))
-    for (const f of exts) extItems.push(join(extDir, f))
-  } catch {
-    // ignore
-  }
-
-  // Also show npm packages from pi settings (best-effort)
-  try {
-    const settingsPath = join(process.env.HOME ?? '', '.pi', 'agent', 'settings.json')
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as any
-    const pkgs: string[] = Array.isArray(settings?.packages) ? settings.packages : []
-    for (const pkg of pkgs) {
-      const s = String(pkg)
-      if (s.startsWith('npm:')) {
-        // Render a two-line bullet structure using markdown indentation.
-        extItems.push(`${s}\n  - index.ts`)
-      } else {
-        extItems.push(s)
-      }
+    try {
+      const settingsPath = join(agentDir, 'settings.json')
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>
+      if (Array.isArray(settings.packages)) count += settings.packages.filter(pkg => typeof pkg === 'string').length
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
 
-  addSection('Extensions', extItems)
+    return count
+  } catch {
+    return 0
+  }
+}
+
+function buildStartupInfo(opts: { cwd: string; updateNotice: string | null }): string {
+  const extensionCount = countLoadedExtensions()
+  const lines = ['`Welcome to PI!`', '', `- ${extensionCount} ${pluralize(extensionCount, 'extension')} loaded`]
+
+  if (existsSync(join(opts.cwd, 'AGENTS.md'))) lines.push('- AGENTS.md loaded')
 
   if (opts.updateNotice) {
-    md.push('---')
-    md.push(opts.updateNotice)
-    md.push('')
+    lines.push('')
+    lines.push(opts.updateNotice)
   }
 
-  // Do NOT include themes (per request).
-  return md.join('\n').trim() + '\n'
+  return lines.join('\n').trim() + '\n'
 }
 
 function readNearestPackageJson(metaUrl: string): {
